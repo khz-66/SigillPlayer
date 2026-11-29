@@ -13,4 +13,4 @@ SigillPlayer stellt eingegebene Wörter und Buchstaben im lateinischen oder hebr
 
 **Export:** Statische Sigille werden als transparente PNG-Datei in /Pictures/Sigill/ gespeichert.
 
-<mark>Der Installer meldet ein veraltetes Android, da die App mit APDE (Processing) erstellt wurde – „Trotzdem installieren“ auswählen.</mark>
+<mark>Der Installer meldet ein veraltetes Android, da die App mit APDE Processing erstellt wurde! Unter "Weitere Details" bitte "Trotzdem installieren" auswählen.</mark>
