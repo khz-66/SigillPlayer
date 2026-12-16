@@ -1,5 +1,6 @@
 import java.util.HashMap;
 import java.util.ArrayList;
+import java.nio.ByteBuffer;
 import processing.core.PImage;
 import processing.core.PFont;
 import processing.core.PGraphics;
@@ -9,6 +10,10 @@ import android.view.WindowManager;
 import android.content.Intent;
 import android.net.Uri;
 import java.io.InputStream;
+import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaFormat;
+import android.media.MediaMuxer;
 
 // @pde.add-android-attr(android:resizeableActivity, "true") 
 
@@ -46,10 +51,10 @@ int bgAlpha=255;
 int bgBrightness=255;
 
 // --- Exportgröße Variablen  ---
-  int minX = 0;
-  int maxX = width;
-  int minY = 0;
-  int maxY = height;
+int minX = 0;
+int maxX = width;
+int minY = 0;
+int maxY = height;
 
 // --- Export Variablen  ---
 String lastPath = "";
@@ -58,6 +63,26 @@ boolean showMessage = false;
 int messageTimer = 0;
 int lastExportTime = 0; // Merkt sich den Zeitpunkt des letzten Exports
 
+// --- Loop & MP4 Export Variablen (Modus 3 & 6) ---
+boolean isRecordingLoop = false;
+boolean isWarmupPhase = false;
+int warmupFrames = 0;
+int warmupRecordedFrames = 0;
+int loopTotalFrames = 0;
+int loopRecordedFrames = 0;
+float loopDurationSeconds = 0;
+
+MediaCodec mp4Encoder = null;
+MediaMuxer mp4Muxer = null;
+int mp4TrackIndex = -1;
+boolean mp4MuxerStarted = false;
+int mp4Width = 0;
+int mp4Height = 0;
+int mp4Fps = 30;
+String mp4OutputPath = "";
+String mp4FileName = "";
+boolean mp4HasError = false;
+String mp4ErrorMsg = "";
 
 
 // Class to hold sigil data
@@ -129,8 +154,9 @@ String[] explanation25 = {
  
 String[] explanation36 = {
       "Lange drücken: Hintergrund Ausblenden.",
-      "Wischen vertikal links: Geschwindigkeit.",
-      "Wischen vertikal rechts: Spurlänge.",
+      "Wischen vertikal links: Spurlänge.",
+      "Wischen vertikal mitte: Geschwindigkeit.",
+      "Wischen unten rechts: MP4-Loop exportieren.",
       "Doppeltipp: Nächste Seite."
 };
  
@@ -148,10 +174,6 @@ String[] explanation4 = {
 
 
 void saveSettings() {
-  // Der sicherste gemeinsame Ordner für Scoped Storage unter Android:
-  // /sdcard/Android/media/dein.paket.name/
-  // APDE nutzt standardmäßig den Paketnamen der Skizze.
-  // "this.getPackageName()" holt diesen dynamisch!
   File dir = new File(
     android.os.Environment.getExternalStorageDirectory(),
     "Android/media/" + getActivity().getPackageName() + "/Sigill"
@@ -159,7 +181,6 @@ void saveSettings() {
   
   if (!dir.exists()) dir.mkdirs();
 
-  // Array-Größe angepasst: 21 Standardelemente + dynamische Sigillen
   String[] settings = new String[21 + sigils.size() * 2]; 
   settings[0] = inputText;
   settings[1] = str(displayMode);
@@ -181,24 +202,18 @@ void saveSettings() {
   settings[17] = str(sigils.size());
   settings[18] = str(isDrawingBackground);
   settings[19] = str(bgColor); 
-  
-  // Bild-Manipulations-Werte an festen Indizes sichern
   settings[20] = str(bgScale);
-  
 
-  // Sigillen-Schleife startet bei Index 21
   int index = 21;
   for (Sigil s : sigils) {
     settings[index++] = s.input;
     settings[index++] = str(s.c);
   }
   
-  // In den sicheren gemeinsamen Ordner speichern
   File settingsFile = new File(dir, "settings.dat");
   saveStrings(settingsFile.getAbsolutePath(), settings);
   println("Datei gespeichert unter: " + settingsFile.getAbsolutePath());
   
-  // ANDROID-SPECIFIC: Bild nativ im gemeinsamen Ordner speichern
   File imageFile = new File(dir, "background.png");
   
   if (bgImage != null && bgImage.width > 0) {
@@ -273,17 +288,14 @@ void loadSettings() {
         drawColor = (bgColor == 255) ? 0 : 200;
       }
       
-      // Bild-Manipulations-Werte laden (mit Sicherheits-Fallback)
       if (settings.length > 22) {
         bgScale = float(settings[20]);
-        
       } else {
         bgScale = 1.0;
         bgAlpha = 255;
         bgBrightness = 255;
       }
 
-      // Sigillen-Schleife liest ab Index 21
       int index = 21;
       for (int i = 0; i < numSigils; i++) {
         Sigil s = new Sigil();
@@ -292,7 +304,6 @@ void loadSettings() {
         sigils.add(s);
       }
       
-      // ANDROID-SPECIFIC: Bild nativ laden
       File imageFile = new File(dir, "background.png");
       if (imageFile.exists()) {
         android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeFile(imageFile.getAbsolutePath());
@@ -335,9 +346,9 @@ void setup() {
   };
   loadSettings();
   displayGraphics = createGraphics(width, height);
-sigilTrail = createGraphics(width, height); // NEU
+  sigilTrail = createGraphics(width, height);
   sigilTrail.beginDraw();
-  sigilTrail.background(0, 0); // Startet vollkommen transparent
+  sigilTrail.background(0, 0);
   sigilTrail.endDraw();
 
   charImages = new HashMap<String, PImage>();
@@ -422,7 +433,7 @@ void draw() {
   if (displayMode == 2 || displayMode == 5) {
       frameRate(5);
   } else if (displayMode == 3 || displayMode == 6) {
-      frameRate(30);
+      frameRate(mp4Fps);
   } else {
       frameRate(20);
   }
@@ -444,31 +455,19 @@ void draw() {
     println("Fehler bei FLAG_KEEP_SCREEN_ON: " + e.getMessage());
   }
 
-      displayGraphics.beginDraw();
+  displayGraphics.beginDraw();
   
-  // 1. HINTERGRUND REFRESH (Bleibt exakt wie zuvor – löscht alte Spuren)
+  // 1. HINTERGRUND REFRESH
   if (displayMode == 3 || displayMode == 6) {
-    if (bgImage != null) {
-      displayGraphics.fill(bgColor, trailHardness);
-      displayGraphics.noStroke();
-      displayGraphics.rect(0, 0, width, height);
-    } else {
-      displayGraphics.fill(bgColor, trailHardness);
-      displayGraphics.noStroke();
-      displayGraphics.rect(0, 0, width, height);
-    }
+    displayGraphics.fill(bgColor, trailHardness);
+    displayGraphics.noStroke();
+    displayGraphics.rect(0, 0, width, height);
   } else {
-    // In allen statischen Modi leeren wir den Hintergrund komplett mit der Farbe
     displayGraphics.background(bgColor);
   }
   
-  // 2. HINTERGRUNDBILD ZEICHNEN (Jetzt komplett unabhängig vom Ausblenden)
+  // 2. HINTERGRUNDBILD ZEICHNEN
   if (bgImage != null) {
-    
-    // Wendet deine Einstellungen (Skalierung, Helligkeit, Alpha) in jedem Modus an
-    
-    // Die Bedingung "if (isDrawingBackground)" wurde hier entfernt.
-    // Das Bild wird nun immer gezeichnet, wenn es geladen ist.
     displayGraphics.pushMatrix();
     displayGraphics.translate(width / 2, height / 2);
     displayGraphics.imageMode(CENTER);
@@ -489,10 +488,7 @@ void draw() {
     displayGraphics.image(bgImage, 0, 0, finalWidth, finalHeight);
     displayGraphics.popMatrix();
     displayGraphics.imageMode(CORNER);
-    
   }
-
-
   
   // 3. SCHRIFTZEICHEN ZEICHNEN
   String cleanedText = inputText;
@@ -519,50 +515,43 @@ void draw() {
           }
       }
   }
+
+  // Zuerst einen kompletten Durchlauf (Vorlauf) abwarten, dann erst den zweiten Durchlauf aufnehmen
+  if ((isWarmupPhase || isRecordingLoop) && (displayMode == 3 || displayMode == 6)) {
+    updateWarmupAndMp4Loop(displayGraphics);
+  }
  
   // 5. INTERFACE & TEXTE
   if (uiActive) {
     drawUI(displayGraphics);
   }
   
-  if (showInstructions) {
+  if (showInstructions && !isWarmupPhase && !isRecordingLoop) {
     drawInstructions(displayGraphics);
   }
-  
     
   // ==========================================
-  // EXPORT MESSAGE OVERLAY (Einfache Zentrierung)
+  // EXPORT MESSAGE OVERLAY
   // ==========================================
   if (showMessage) {
     displayGraphics.pushStyle();
     
-    // Hintergrund-Rechteck zeichnen
     displayGraphics.fill(0, 180);
     displayGraphics.rectMode(CENTER);
     displayGraphics.noStroke();
     displayGraphics.rect(width/2, height/2, width * 0.8, height * 0.18);
 
-    // Text-Einstellungen
     displayGraphics.fill(255);
     displayGraphics.textSize(min(width, height) * 0.035);
-    
-    // WICHTIG: Wenn wir nur einen X/Y-Punkt angeben, sorgt diese Zeile 
-    // für eine absolut fehlerfreie vertikale und horizontale Zentrierung!
     displayGraphics.textAlign(CENTER, CENTER);
-    
-    // Wir zeichnen den Text genau auf den Mittelpunkt des Bildschirms.
-    // Processing kümmert sich von alleine um den Zeilenumbruch an dem "\n".
     displayGraphics.text(exportMessage, width/2, height/2);
     
     displayGraphics.popStyle();
   }
 
-  
-
-
   displayGraphics.endDraw();
   image(displayGraphics, 0, 0);
-} // <--- Hier fehlte die schließende Klammer für void draw()
+}
 
 
 void resetImageSettings() {
@@ -572,13 +561,10 @@ void resetImageSettings() {
 }
 
 
-
 //==================================
 // draw ui
 //==================================
 void drawUI(PGraphics pg) {
-// ... ab hier geht es normal weiter mit deinem Code
-
     pg.pushStyle();
     pg.noStroke();
     float inputWidth = width * 0.4;
@@ -808,13 +794,10 @@ void keyPressed() {
 //==================================
 
 void touchStarted() {
-  
-   // NEU: Wenn die Export-Meldung offen ist, schließe sie und tu sonst nichts
   if (showMessage) {
     showMessage = false;
-    return; // Beendet touchStarted() sofort, damit kein UI-Element darunter getriggert wird
+    return;
   }
-
   
   touchStartTime = millis();
   touchStartX = mouseX;
@@ -942,25 +925,21 @@ void touchStarted() {
 //==================================
 
 void mouseDragged() {
-  // Wir prüfen zuerst, ob überhaupt ein Bild geladen ist
-  if (bgImage == null) return;
-
-  // Der vertikale Streich-Wert (Delta)
   float dy = pmouseY - mouseY; 
 
   switch (displayMode) {
     case 1:
     case 4:
-      // Modus 1 & 4: Bildskalierung in der Mitte (40% - 60% Breite)
+      if (bgImage == null) return;
       if (mouseX > 0.4 * width && mouseX < 0.6 * width) {
-        bgScale += dy * 0.005; // Etwas feinfühliger als 0.001, je nach Bedarf anpassen
+        bgScale += dy * 0.005;
         bgScale = constrain(bgScale, 0.1, 5.0);
       }
       break;
 
     case 2:
     case 5:
-      // speichern bzw. export
+      if (bgImage == null) return;
       if (mouseX > 0.4 * width && mouseX < 0.6 * width) {
         // speichern bzw. export
       }
@@ -968,9 +947,10 @@ void mouseDragged() {
 
     case 3:
     case 6:
-      // speichern bzw. export
-      if (mouseX > 0.4 * width && mouseX < 0.6 * width) {
-        // speichern bzw. export
+      // Geschwindigkeit vertikal in der Mitte regeln (wischen nach oben = schneller)
+      if (!inputActive && activeSigilIndex == -1 && mouseX > 0.4 * width && mouseX < 0.6 * width) {
+        animationSpeed += dy * 0.00005;
+        animationSpeed = constrain(animationSpeed, 0.001, 0.1);
       }
       break;
   }
@@ -1002,7 +982,7 @@ void touchMoved() {
           manualCircularCharSize = constrain(manualCircularCharSize, 50, 250);
         } else if (mouseX >= 0.7*width){
           if (millis() - lastExportTime > 2000) { 
-            lastExportTime = millis(); // Zeitstempel aktualisieren
+            lastExportTime = millis();
             exportClean();
           }
         }
@@ -1013,18 +993,20 @@ void touchMoved() {
           manualSquareCharSize = constrain(manualSquareCharSize, 50, 500);
         } else if (mouseX >= 0.7*width){
           if (millis() - lastExportTime > 2000) { 
-            lastExportTime = millis(); // Zeitstempel aktualisieren
+            lastExportTime = millis();
             exportClean();
           }
         }
     } else if (displayMode == 3 || displayMode == 6) {
       float dy = mouseY - pmouseY;
       if (mouseX < 0.3*width) {
-        animationSpeed -= dy * 0.00001;
-        animationSpeed = constrain(animationSpeed, 0.001, 0.1);
-      } else if (mouseX > 0.7*width) {
-        trailHardness += dy * 0.01;
+        trailHardness += dy * 0.05;
         trailHardness = constrain(trailHardness, 1, 255);
+      } else if (mouseX > 0.7*width && dy > 2) {
+        if (!isWarmupPhase && !isRecordingLoop && millis() - lastExportTime > 2000) {
+          lastExportTime = millis();
+          startMp4LoopExport();
+        }
       }
     } else if (displayMode == 4) {
       float dy = mouseY - pmouseY;
@@ -1042,9 +1024,6 @@ void touchMoved() {
 //==================================
 
 void touchEnded() {
-  
- 
-  
     long pressDuration = millis() - touchStartTime;
     float inputWidth = width * 0.4;
     float inputHeight = height * 0.05;
@@ -1092,15 +1071,12 @@ void touchEnded() {
             }
         }
     }
-    
-    
 }
 
 //==================================
 // bild laden
 //==================================
 
-// --- Android File Picker Methoden ---
 void openFilePicker() {
   if (getActivity() == null) return;
   isSelectingImage = true;
@@ -1125,18 +1101,13 @@ void onActivityResult(int requestCode, int resultCode, Intent data) {
         InputStream inputStream = getActivity().getContentResolver().openInputStream(uri);
         byte[] bytes = loadBytes(inputStream);
         
-        // 1. Dekodiere das Bild zuerst als natives Android-Bitmap
         android.graphics.Bitmap loadedBitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
         
         if (loadedBitmap != null && loadedBitmap.getWidth() > 0) {
-          // 2. Weise es deiner Processing PImage-Variable zu
           bgImage = new PImage(loadedBitmap);
           resetImageSettings();
+          saveSettings(); 
           
-          // 3. 
-           saveSettings(); 
-          
-          // 4. BILD DIREKT UND SICHER SPEICHERN
           File internalDir = getActivity().getFilesDir();
           File imageFile = new File(internalDir, "background.png");
           java.io.FileOutputStream fos = new java.io.FileOutputStream(imageFile);
@@ -1161,10 +1132,7 @@ void onActivityResult(int requestCode, int resultCode, Intent data) {
 //==================================
 
 void mousePressed() {
-  
-  // NEU: Verhindert Modus-Wechsel, wenn die Meldung gerade geschlossen wurde
   if (!showMessage && millis() - messageTimer < 100) { 
-    // Ein kleiner Puffer, da touchStarted die Variable showMessage kurz vor mousePressed auf false setzt
     return;
   }
   if (showMessage) {
@@ -1206,23 +1174,21 @@ void mousePressed() {
     boolean touchedButton = (mouseX > buttonX && mouseX < buttonX + buttonSize && mouseY > buttonY && mouseY < buttonY + buttonSize) ||
                             (mouseX > removeButtonX && mouseX < removeButtonX + buttonSize && mouseY > buttonY && mouseY < buttonY + buttonSize);
       
-// moduswechsel      
-                            
     if (!touchedInputFields && !colorPaletteTouched && !touchedButton) {
-      
-     clearAllSigilBuffers();
-     deleteInstructions();
+      if (isWarmupPhase || isRecordingLoop) {
+        abortMp4LoopExport("Abgebrochen durch Moduswechsel");
+      }
+      clearAllSigilBuffers();
+      deleteInstructions();
       
       if (displayMode == 1) {
         displayMode = 2;
         uiActive = false;
-        
         count=0;
         showInstructions = true;
       } else if (displayMode == 2) {
         displayMode = 3;
         uiActive = false;
-        
         count=0;
         showInstructions = true;
         for (Sigil s : sigils) {
@@ -1232,19 +1198,16 @@ void mousePressed() {
       } else if (displayMode == 3) {
         displayMode = 4;
         uiActive = true;
-        
         showInstructions = true;
         isDrawingBackground=true;
       } else if (displayMode == 4) {
         displayMode = 5;
         uiActive = false;
-        
         count=0;
         showInstructions = true;
       } else if (displayMode == 5) {
         displayMode = 6;
         uiActive = false;
-        
         count=0;
         showInstructions = true;
         for (Sigil s : sigils) {
@@ -1254,7 +1217,6 @@ void mousePressed() {
       } else if (displayMode == 6) {
         displayMode = 1;
         uiActive = true;
-        
         showInstructions = true;
         isDrawingBackground=true;
       }
@@ -1670,25 +1632,305 @@ ArrayList<float[]> getSquarePositions(String text, float centerX, float centerY,
 //-----
 
 void clearAllSigilBuffers() {
-  // 1. Hauptgrafik sofort leeren, damit im nächsten Frame nichts Altes durchscheint
   displayGraphics.beginDraw();
   displayGraphics.background(bgColor);
   displayGraphics.endDraw();
   
-  // 2. Den Animations-Trail-Buffer ebenfalls komplett leeren (wichtig für Mode 3 & 6)
   if (sigilTrail != null) {
     sigilTrail.beginDraw();
-    sigilTrail.clear(); // Setzt alle Pixel auf transparent (0, 0)
+    sigilTrail.clear();
     sigilTrail.endDraw();
   }
   
-  // 3. Den Zustand und die gezeichnete Historie JEDES Sigills zurücksetzen
   for (Sigil s : sigils) {
     s.progress = 0;
     s.firstDraw = true;
     s.prevPointX = 0;
     s.prevPointY = 0;
-    s.trailHistory.clear(); // Löscht die alten Linien-Punkte restlos
+    s.trailHistory.clear();
+  }
+}
+
+//==================================
+// MP4 Loop Export mit Vorlauf-Durchlauf
+//==================================
+
+void startMp4LoopExport() {
+  resetAllSigilsForLoop();
+
+  int singleLoopFrames = max(1, ceil(1.0 / animationSpeed));
+  warmupFrames = singleLoopFrames;
+  warmupRecordedFrames = 0;
+  loopTotalFrames = singleLoopFrames;
+  loopRecordedFrames = 0;
+  loopDurationSeconds = loopTotalFrames / (float)mp4Fps;
+
+  mp4HasError = false;
+  mp4ErrorMsg = "";
+  mp4MuxerStarted = false;
+  mp4TrackIndex = -1;
+
+  mp4Width = width & ~1;
+  mp4Height = height & ~1;
+  if (mp4Width < 64) mp4Width = 640;
+  if (mp4Height < 64) mp4Height = 360;
+
+  File dir = new File(
+    android.os.Environment.getExternalStoragePublicDirectory(
+      android.os.Environment.DIRECTORY_MOVIES),
+    "Sigill"
+  );
+  if (!dir.exists()) dir.mkdirs();
+
+  mp4FileName =
+    "sigill_" +
+    year() +
+    nf(month(), 2) +
+    nf(day(), 2) + "_" +
+    nf(hour(), 2) +
+    nf(minute(), 2) +
+    nf(second(), 2) +
+    ".mp4";
+
+  File outFile = new File(dir, mp4FileName);
+  mp4OutputPath = outFile.getAbsolutePath();
+
+  try {
+    MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, mp4Width, mp4Height);
+    format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar);
+    int bitrate = max(1500000, mp4Width * mp4Height * 4);
+    format.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+    format.setInteger(MediaFormat.KEY_FRAME_RATE, mp4Fps);
+    format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
+
+    mp4Encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+    mp4Encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+    mp4Encoder.start();
+
+    mp4Muxer = new MediaMuxer(mp4OutputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+
+    // 1. Durchlauf als Vorlauf laufen lassen, damit Spur bereits aufgebaut ist
+    isWarmupPhase = true;
+    isRecordingLoop = false;
+    println("MP4-Vorlauf gestartet (" + warmupFrames + " Frames), danach Aufnahme von " + loopTotalFrames + " Frames.");
+  } catch (Exception e) {
+    mp4HasError = true;
+    mp4ErrorMsg = e.getMessage();
+    println("Fehler beim Starten des MP4-Encoders: " + mp4ErrorMsg);
+    releaseMp4Resources(true);
+    isWarmupPhase = false;
+    isRecordingLoop = false;
+    exportMessage = "MP4-Export fehlgeschlagen:\n" + mp4ErrorMsg;
+    showMessage = true;
+    messageTimer = millis();
+  }
+}
+
+void resetAllSigilsForLoop() {
+  for (Sigil s : sigils) {
+    s.progress = 0;
+    s.firstDraw = true;
+    s.prevPointX = 0;
+    s.prevPointY = 0;
+    s.trailHistory.clear();
+  }
+
+  if (sigilTrail != null) {
+    sigilTrail.beginDraw();
+    sigilTrail.clear();
+    sigilTrail.endDraw();
+  }
+}
+
+void updateWarmupAndMp4Loop(PGraphics pg) {
+  if (isWarmupPhase) {
+    warmupRecordedFrames++;
+    if (warmupRecordedFrames >= warmupFrames) {
+      isWarmupPhase = false;
+      isRecordingLoop = true;
+      loopRecordedFrames = 0;
+      println("Vorlauf beendet – starte Aufnahme des 2. Durchlaufs.");
+    }
+    return;
+  }
+
+  if (isRecordingLoop) {
+    recordMp4Frame(pg);
+  }
+}
+
+void recordMp4Frame(PGraphics pg) {
+  if (!isRecordingLoop || mp4Encoder == null || mp4Muxer == null) return;
+
+  try {
+    pg.loadPixels();
+    android.graphics.Bitmap frameBitmap = android.graphics.Bitmap.createBitmap(
+      mp4Width,
+      mp4Height,
+      android.graphics.Bitmap.Config.ARGB_8888
+    );
+
+    int[] cropPixels = new int[mp4Width * mp4Height];
+    for (int y = 0; y < mp4Height; y++) {
+      int srcRowOffset = y * width;
+      int dstRowOffset = y * mp4Width;
+      int copyW = min(mp4Width, width);
+      System.arraycopy(pg.pixels, srcRowOffset, cropPixels, dstRowOffset, copyW);
+    }
+    frameBitmap.setPixels(cropPixels, 0, mp4Width, 0, 0, mp4Width, mp4Height);
+
+    byte[] nv12 = argbToNv12(cropPixels, mp4Width, mp4Height);
+    frameBitmap.recycle();
+
+    long ptsUs = (loopRecordedFrames * 1000000L) / mp4Fps;
+    boolean isLastFrame = (loopRecordedFrames >= loopTotalFrames - 1);
+
+    encodeNv12Frame(nv12, ptsUs, isLastFrame);
+    drainMp4Encoder(isLastFrame);
+
+    loopRecordedFrames++;
+
+    if (loopRecordedFrames >= loopTotalFrames) {
+      finishMp4LoopExport();
+    }
+  } catch (Exception e) {
+    mp4HasError = true;
+    mp4ErrorMsg = e.getMessage();
+    println("Fehler beim Kodieren von Frame " + loopRecordedFrames + ": " + mp4ErrorMsg);
+    abortMp4LoopExport("Encoder-Fehler: " + mp4ErrorMsg);
+  }
+}
+
+byte[] argbToNv12(int[] argb, int w, int h) {
+  int frameSize = w * h;
+  byte[] nv12 = new byte[frameSize + (frameSize / 2)];
+  int yIndex = 0;
+  int uvIndex = frameSize;
+
+  for (int j = 0; j < h; j++) {
+    for (int i = 0; i < w; i++) {
+      int pixel = argb[j * w + i];
+      int r = (pixel >> 16) & 0xff;
+      int g = (pixel >> 8) & 0xff;
+      int b = pixel & 0xff;
+
+      int y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+      y = max(16, min(235, y));
+      nv12[yIndex++] = (byte) y;
+
+      if (j % 2 == 0 && i % 2 == 0) {
+        int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+        int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+        u = max(16, min(240, u));
+        v = max(16, min(240, v));
+        nv12[uvIndex++] = (byte) u;
+        nv12[uvIndex++] = (byte) v;
+      }
+    }
+  }
+  return nv12;
+}
+
+void encodeNv12Frame(byte[] nv12, long ptsUs, boolean endOfStream) {
+  int inputIndex = mp4Encoder.dequeueInputBuffer(10000);
+  if (inputIndex >= 0) {
+    ByteBuffer inputBuffer = mp4Encoder.getInputBuffer(inputIndex);
+    if (inputBuffer != null) {
+      inputBuffer.clear();
+      int len = min(nv12.length, inputBuffer.capacity());
+      inputBuffer.put(nv12, 0, len);
+      int flags = endOfStream ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0;
+      mp4Encoder.queueInputBuffer(inputIndex, 0, len, ptsUs, flags);
+    }
+  }
+}
+
+void drainMp4Encoder(boolean endOfStream) {
+  MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
+  while (true) {
+    int outputIndex = mp4Encoder.dequeueOutputBuffer(bufferInfo, 10000);
+    if (outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+      if (!endOfStream) break;
+    } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+      if (!mp4MuxerStarted) {
+        MediaFormat newFormat = mp4Encoder.getOutputFormat();
+        mp4TrackIndex = mp4Muxer.addTrack(newFormat);
+        mp4Muxer.start();
+        mp4MuxerStarted = true;
+      }
+    } else if (outputIndex >= 0) {
+      ByteBuffer outputBuffer = mp4Encoder.getOutputBuffer(outputIndex);
+      if (outputBuffer != null && bufferInfo.size > 0) {
+        if (!mp4MuxerStarted) {
+          MediaFormat fallbackFormat = mp4Encoder.getOutputFormat();
+          mp4TrackIndex = mp4Muxer.addTrack(fallbackFormat);
+          mp4Muxer.start();
+          mp4MuxerStarted = true;
+        }
+        if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+          outputBuffer.position(bufferInfo.offset);
+          outputBuffer.limit(bufferInfo.offset + bufferInfo.size);
+          mp4Muxer.writeSampleData(mp4TrackIndex, outputBuffer, bufferInfo);
+        }
+      }
+      mp4Encoder.releaseOutputBuffer(outputIndex, false);
+      if ((bufferInfo.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+        break;
+      }
+    }
+  }
+}
+
+void finishMp4LoopExport() {
+  isWarmupPhase = false;
+  isRecordingLoop = false;
+  releaseMp4Resources(false);
+
+  if (!mp4HasError) {
+    lastPath = mp4OutputPath;
+    println("MP4 gespeichert: " + lastPath);
+    exportMessage = "MP4 gespeichert in /Movies/Sigill/:\n" + mp4FileName;
+    showMessage = true;
+    messageTimer = millis();
+  }
+}
+
+void abortMp4LoopExport(String reason) {
+  isWarmupPhase = false;
+  isRecordingLoop = false;
+  releaseMp4Resources(true);
+  exportMessage = reason;
+  showMessage = true;
+  messageTimer = millis();
+}
+
+void releaseMp4Resources(boolean deletePartialFile) {
+  try {
+    if (mp4Encoder != null) {
+      try { mp4Encoder.stop(); } catch (Exception ignored) {}
+      try { mp4Encoder.release(); } catch (Exception ignored) {}
+      mp4Encoder = null;
+    }
+  } catch (Exception ignored) {}
+
+  try {
+    if (mp4Muxer != null) {
+      if (mp4MuxerStarted) {
+        try { mp4Muxer.stop(); } catch (Exception ignored) {}
+      }
+      try { mp4Muxer.release(); } catch (Exception ignored) {}
+      mp4Muxer = null;
+    }
+  } catch (Exception ignored) {}
+
+  mp4MuxerStarted = false;
+  mp4TrackIndex = -1;
+
+  if (deletePartialFile && mp4OutputPath != null && !mp4OutputPath.isEmpty()) {
+    File partial = new File(mp4OutputPath);
+    if (partial.exists()) {
+      partial.delete();
+    }
   }
 }
 
@@ -1729,7 +1971,6 @@ void drawSigilLines(ArrayList<float[]> matchedWordPositions, int mode, Sigil sig
       if (sigil.progress > 1.0) {
         sigil.progress = 0;
         sigil.firstDraw = true;
-        // sigil.trailHistory.clear();
       }
       
       float totalDistance = 0;
@@ -1763,14 +2004,9 @@ void drawSigilLines(ArrayList<float[]> matchedWordPositions, int mode, Sigil sig
         float[] firstPos = matchedSigilPositions.get(0);
         sigil.prevPointX = firstPos[0];
         sigil.prevPointY = firstPos[1];
-        // sigil.trailHistory.clear();
         sigil.trailHistory.add(new float[]{firstPos[0], firstPos[1]});
         sigil.firstDraw = false;
       }
-      
-      
-      
-      
       
       sigil.prevPointX = animatedX;
       sigil.prevPointY = animatedY;
@@ -1813,15 +2049,12 @@ void drawSigilLines(ArrayList<float[]> matchedWordPositions, int mode, Sigil sig
 //==================================
 
 void berechneGrafikGroesse() {
-  // WICHTIG: Setze die Werte vor jeder Berechnung auf die Extrempunkte zurück!
   minX = width;
   maxX = 0;
   minY = height;
   maxY = 0;
 
-  // 1. KOMPONENTE: HINTERGRUNDBILD
   if (bgImage != null && (isDrawingBackground || (displayMode != 3 && displayMode != 6))) {
-    // Hier nutzen wir die gleichen Variablen wie beim Zeichnen in draw()
     float imgRatio = (float)bgImage.width / bgImage.height;
     float screenRatio = (float)width / height;
     float baseScale = (imgRatio > screenRatio) ? (float)width / bgImage.width : (float)height / bgImage.height;
@@ -1840,9 +2073,7 @@ void berechneGrafikGroesse() {
     maxY = max(maxY, bgMaxY);
   }
 
-  // 2. KOMPONENTE: GEOMETRISCHER HINTERGRUND (Kreis / Quadrat)
   if (displayMode == 1 || displayMode == 2 || displayMode == 3) {
-    // Berücksichtige bei Kreisen auch den Versatz des äußeren Kreis-Rings (+ outerCircleRadiusOffset)
     float vollerRadius = manualRadius + outerCircleRadiusOffset;
     int geoMinX = (int)((width  / 2) - vollerRadius);
     int geoMaxX = (int)((width  / 2) + vollerRadius);
@@ -1865,8 +2096,6 @@ void berechneGrafikGroesse() {
     maxY = max(maxY, sqMaxY);
   }
 
-  // 3. KOMPONENTE: DIE AKTUELLEN SIGILLEN-PUNKTE BERECHNEN
-  // Dadurch wird verhindert, dass Linienenden abgeschnitten werden
   ArrayList<float[]> punkte = null;
   if (displayMode <= 3) {
     punkte = getCircularPositions(inputText, width/2, height/2, displayGraphics);
@@ -1883,7 +2112,6 @@ void berechneGrafikGroesse() {
     }
   }
 
-  // Sicherheits-Fallback: Falls aus irgendeinem Grund nichts berechnet wurde
   if (maxX <= minX || maxY <= minY) {
     minX = 0;
     maxX = width;
@@ -1911,31 +2139,17 @@ void drawTrail(Sigil sigil, PGraphics pg) {
   float[] h=sigil.trailHistory.get(sigil.trailHistory.size()-1);
   pg.noStroke(); pg.fill(sigil.c); pg.ellipse(h[0],h[1],spriteSize,spriteSize);
 }
+
 void exportClean() {
-
-  // =========================
-  // 1) SCREENSHOT (ohne UI wenn möglich)
-  // =========================
   PImage img = get();
-
-  
-
   berechneGrafikGroesse();
-  
 
-  // =========================
-  // 3) RAHMEN
-  // =========================
   int pad = 20;
-
   minX = max(0, minX - pad);
   minY = max(0, minY - pad);
   maxX = min(width-1, maxX + pad);
   maxY = min(height-1, maxY + pad);
 
-  // =========================
-  // 4) CROP
-  // =========================
   PImage cropped = img.get(
     minX,
     minY,
@@ -1943,11 +2157,6 @@ void exportClean() {
     maxY - minY
   );
 
-
-
-  // =========================
-  // 6) SPEICHERN
-  // =========================
   File dir = new File(
     android.os.Environment.getExternalStoragePublicDirectory(
       android.os.Environment.DIRECTORY_PICTURES),
@@ -1966,18 +2175,12 @@ void exportClean() {
     ".png";
 
   File out = new File(dir, filename);
-
   cropped.save(out.getAbsolutePath());
 
   lastPath = out.getAbsolutePath();
-
   println("Gespeichert: " + lastPath);
   
-  
-  // EINFACHER TRICK: Wir trennen den Pfad manuell nach "Sigill/", 
-  // damit er in zwei perfekt zentrierten Zeilen dargestellt wird:
   exportMessage = "Gespeichert in /Pictures/Sigill/:\n" + filename;
-  
   showMessage = true;
   messageTimer = millis();
 }
