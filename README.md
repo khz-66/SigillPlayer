@@ -1,4 +1,4 @@
-SigillPlayer ist ein interaktiver Editor für für Android, mit dem sich aus Texten magische Siegel (Sigille) in Kreis- oder Quadrat-Anordnung erzeugen, animieren und als PNG exportieren lassen.
+SigillPlayer ist ein interaktiver Editor für für Android, mit dem sich aus Texten magische Siegel (Sigille) in Kreis- oder Quadrat-Anordnung erzeugen, animieren und als PNG bzw. Video exportieren lassen.
 
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-DFFF00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://www.buymeacoffee.com/khz66)
 
@@ -11,6 +11,6 @@ SigillPlayer stellt eingegebene Wörter und Buchstaben im lateinischen oder hebr
 
 **Einstellbare Parameter:** Wischen für Radius/Größe, Geschwindigkeit und Spurlänge der Animation; langes Drücken zum Einfügen eines beliebigen Hintergrundbildes; Doppeltipp wechselt die Anzeige-Modi (Kreis/Quadrat, statisch/Animation).
 
-**Export:** Statische Sigille werden als transparente PNG-Datei in /Pictures/Sigill/ gespeichert.
+**Export:** Statische Sigille werden als transparente PNG-Datei in /Pictures/Sigill/ und Animationen als mp4-Video in /Movies/Sigill gespeichert.
 
 <mark>Der Installer meldet ein veraltetes Android, da die App mit APDE Processing erstellt wurde! Unter "Weitere Details" bitte "Trotzdem installieren" auswählen.</mark>
